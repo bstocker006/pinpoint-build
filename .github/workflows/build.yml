@@ -1,1 +1,68 @@
-
+name: Build Pinpoint for iPhone
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - name: Fetch the exact upstream release
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init upstream
+          git -C upstream remote add origin https://github.com/ChrisMack32/Locus.git
+          git -C upstream fetch --depth 1 origin bd0c1c39509ddc76ffe2c295624df903132b556f
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = bd0c1c39509ddc76ffe2c295624df903132b556f
+          git -C upstream status --short
+      - name: Personalise app name and record source changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          p = Path('upstream/Locus/Resources/Info.plist')
+          with p.open('rb') as f:
+              info = plistlib.load(f)
+          assert info['CFBundleDisplayName'] == 'Locus'
+          info['CFBundleDisplayName'] = 'Pinpoint'
+          with p.open('wb') as f:
+              plistlib.dump(info, f, sort_keys=False)
+          PY
+          git -C upstream diff > output/source-changes.patch
+          git -C upstream rev-parse HEAD > output/upstream-commit.txt
+          cp upstream/LICENSE output/UPSTREAM-LICENSE.txt
+          find upstream/Vendor -iname '*license*' -type f -print > output/vendor-license-paths.txt
+      - name: Build unsigned device app
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcodebuild -project upstream/Locus.xcodeproj -scheme Locus             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS'             -derivedDataPath "$PWD/derived" CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''             PRODUCT_BUNDLE_IDENTIFIER=com.personal.pinpoint.location build
+      - name: Package IPA and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=derived/Build/Products/Release-iphoneos/Locus.app
+          test -d "$APP"
+          test -f "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Info.plist" | grep -x Pinpoint
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -x com.personal.pinpoint.location
+          mkdir -p package/Payload
+          ditto "$APP" package/Payload/Locus.app
+          (cd package && zip -qry ../output/Pinpoint.ipa Payload)
+          (cd output && shasum -a 256 Pinpoint.ipa > SHA256.txt)
+      - name: Upload unsigned app and build records
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Pinpoint-iPhone
+          path: output/
+          if-no-files-found: error
+          retention-days: 5
